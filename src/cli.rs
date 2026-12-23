@@ -137,6 +137,18 @@ pub enum Commands {
         /// Also alias rm="rinode rm" in your shell
         #[arg(long)]
         alias_rm: bool,
+
+        /// Interactively prompt and inject shell integration into configuration files
+        #[arg(long)]
+        inject: bool,
+
+        /// Automatically confirm prompts when injecting shell integration
+        #[arg(short = 'y', long)]
+        yes: bool,
+
+        /// Remove injected shell integration from configuration files
+        #[arg(long)]
+        remove: bool,
     },
 
     /// Manage or test pattern and directory exclusions

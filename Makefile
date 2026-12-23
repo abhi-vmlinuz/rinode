@@ -28,8 +28,10 @@ install-user: build
 	install -m 644 man/rinode.1 $(HOME)/.local/share/man/man1/rinode.1
 	install -d $(HOME)/.config/fish/completions
 	install -m 644 completions/rinode.fish $(HOME)/.config/fish/completions/rinode.fish
+	install -m 644 completions/r.fish $(HOME)/.config/fish/completions/r.fish
 	install -d $(HOME)/.local/share/bash-completion/completions
 	install -m 644 completions/rinode.bash $(HOME)/.local/share/bash-completion/completions/rinode
+	ln -sf rinode $(HOME)/.local/share/bash-completion/completions/r
 	@echo ""
 	@echo "rinode user installation complete ($(HOME)/.local/bin/rinode)."
 	@echo "Make sure ~/.local/bin is on your PATH, then restart your shell:"
@@ -40,6 +42,9 @@ install-user: build
 	@echo "  Fish (~/.config/fish/config.fish):"
 	@echo "    set -gx PATH \"\$$HOME/.local/bin\" \$$PATH"
 	@echo ""
+	@if [ -t 0 ] || [ -c /dev/tty ]; then \
+		$(HOME)/.local/bin/rinode init --inject || true; \
+	fi
 
 install: build
 	install -d $(DESTDIR)$(BINDIR)
@@ -49,33 +54,48 @@ install: build
 	# Bash completions (modern vendor path + legacy fallback)
 	install -d $(DESTDIR)$(BASHCOMPDIR)
 	install -m 644 completions/rinode.bash $(DESTDIR)$(BASHCOMPDIR)/rinode
+	ln -sf rinode $(DESTDIR)$(BASHCOMPDIR)/r
 	install -d $(DESTDIR)/etc/bash_completion.d
 	install -m 644 completions/rinode.bash $(DESTDIR)/etc/bash_completion.d/rinode
 	# Fish completions
 	install -d $(DESTDIR)$(FISHCOMPDIR)
 	install -m 644 completions/rinode.fish $(DESTDIR)$(FISHCOMPDIR)/rinode.fish
+	install -m 644 completions/r.fish $(DESTDIR)$(FISHCOMPDIR)/r.fish
 	# Zsh completions
 	install -d $(DESTDIR)$(ZSHCOMPDIR)
 	install -m 644 completions/_rinode $(DESTDIR)$(ZSHCOMPDIR)/_rinode
+	# Sync user copy if present to prevent stale shadowing
+	@if [ -n "$$SUDO_USER" ]; then \
+		USER_HOME=$$(getent passwd "$$SUDO_USER" | cut -d: -f6); \
+		if [ -f "$$USER_HOME/.config/fish/completions/rinode.fish" ]; then \
+			install -m 644 completions/rinode.fish "$$USER_HOME/.config/fish/completions/rinode.fish"; \
+			install -m 644 completions/r.fish "$$USER_HOME/.config/fish/completions/r.fish"; \
+		fi; \
+	fi
 	# System configuration
 	install -d $(DESTDIR)$(SYSCONFDIR)
 	test -f $(DESTDIR)$(SYSCONFDIR)/config.toml || install -m 644 rinode.toml $(DESTDIR)$(SYSCONFDIR)/config.toml
+	@if [ -n "$$SUDO_USER" ]; then \
+		USER_HOME=$$(getent passwd "$$SUDO_USER" | cut -d: -f6); \
+		if [ -t 0 ] || [ -c /dev/tty ]; then \
+			sudo -u "$$SUDO_USER" env "HOME=$$USER_HOME" "SUDO_USER=$$SUDO_USER" $(DESTDIR)$(BINDIR)/rinode init --inject || true; \
+		fi; \
+	elif [ -t 0 ] || [ -c /dev/tty ]; then \
+		$(DESTDIR)$(BINDIR)/rinode init --inject || true; \
+	fi
 	@echo ""
 	@echo "rinode systemwide installation complete."
 	@echo "------------------------------------------------------------"
-	@echo "To enable the 'r' shortcut and shell integration, add to your shell config:"
+	@echo "To enable the 'r' shortcut and shell integration manually, add to your shell config:"
 	@echo ""
 	@echo "  Fish (~/.config/fish/config.fish):"
-	@echo "    rinode init fish | source"
+	@echo "    rinode init fish --alias-rm | source"
 	@echo ""
 	@echo "  Bash (~/.bashrc):"
-	@echo "    eval \"\$$(rinode init bash)\""
+	@echo "    eval \"\$$(rinode init bash --alias-rm)\""
 	@echo ""
 	@echo "  Zsh (~/.zshrc):"
-	@echo "    eval \"\$$(rinode init zsh)\""
-	@echo ""
-	@echo "To also alias 'rm' to 'rinode rm', add --alias-rm to the command:"
-	@echo "  rinode init fish --alias-rm | source"
+	@echo "    eval \"\$$(rinode init zsh --alias-rm)\""
 	@echo "------------------------------------------------------------"
 	@echo ""
 	@INSTALLED_REAL="$$(readlink -f "$(DESTDIR)$(BINDIR)/rinode" 2>/dev/null || echo "$(DESTDIR)$(BINDIR)/rinode")"; \
@@ -99,6 +119,15 @@ install: build
 	fi
 
 uninstall:
+	@if command -v rinode >/dev/null 2>&1; then \
+		rinode init --remove 2>/dev/null || true; \
+	fi
+	@if [ -n "$$SUDO_USER" ]; then \
+		USER_HOME=$$(getent passwd "$$SUDO_USER" | cut -d: -f6); \
+		if [ -n "$$USER_HOME" ] && command -v rinode >/dev/null 2>&1; then \
+			sudo -u "$$SUDO_USER" env "HOME=$$USER_HOME" rinode init --remove 2>/dev/null || true; \
+		fi; \
+	fi
 	rm -f $(DESTDIR)$(BINDIR)/rinode
 	rm -f $(DESTDIR)$(MANDIR)/rinode.1
 	rm -f $(DESTDIR)$(BASHCOMPDIR)/rinode
@@ -139,7 +168,7 @@ uninstall:
 purge: uninstall
 
 test: build
-	bash tests/integration_test.sh
+	bash tests/integration_test.sh < /dev/null
 
 clean:
 	$(CARGO) clean

@@ -381,15 +381,26 @@ impl Db {
         Ok(self.conn.last_insert_rowid())
     }
 
-    pub fn list_active(&self, limit: Option<usize>) -> Result<Vec<EntryRecord>> {
-        let limit_clause = match limit {
-            Some(n) => format!("LIMIT {}", n),
-            None => "".to_string(),
-        };
+    /// Whether the preserved payload for an entry is actually available on disk.
+    /// Symlinks store their target in the database and have no storage blob.
+    pub fn storage_available(entry: &EntryRecord) -> bool {
+        if entry.link_type == "SYMLINK" {
+            return true;
+        }
+        !entry.vault_path.is_empty() && resolve_storage_path(&entry.vault_path).is_some()
+    }
 
+    fn mark_missing_if_needed(mut entry: EntryRecord) -> EntryRecord {
+        if entry.status == "PRESERVED" && !Self::storage_available(&entry) {
+            entry.status = "MISSING".to_string();
+        }
+        entry
+    }
+
+    pub fn list_active(&self, limit: Option<usize>) -> Result<Vec<EntryRecord>> {
         let sql = format!(
-            "SELECT {} FROM entries WHERE status = 'PRESERVED' ORDER BY deleted_at DESC {}",
-            SELECT_COLS, limit_clause
+            "SELECT {} FROM entries WHERE status = 'PRESERVED' ORDER BY deleted_at DESC, id DESC",
+            SELECT_COLS
         );
 
         let mut stmt = self.conn.prepare(&sql)?;
@@ -397,21 +408,24 @@ impl Db {
 
         let mut entries = Vec::new();
         for r in rows {
-            entries.push(r?);
+            let entry = r?;
+            if !Self::storage_available(&entry) {
+                continue;
+            }
+            entries.push(entry);
+            if let Some(n) = limit {
+                if entries.len() >= n {
+                    break;
+                }
+            }
         }
         Ok(entries)
     }
 
     pub fn list_history(&self, limit: Option<usize>) -> Result<Vec<EntryRecord>> {
-        let limit_clause = match limit {
-            Some(n) => format!("LIMIT {}", n),
-            None => "".to_string(),
-        };
-
         let sql = format!(
-            "SELECT {} FROM entries WHERE status IN ('RESTORED', 'PURGED', 'EXCLUDED') \
-             ORDER BY COALESCE(purged_at, restored_at, deleted_at) DESC, id DESC {}",
-            SELECT_COLS, limit_clause
+            "SELECT {} FROM entries WHERE status IN ('PRESERVED', 'RESTORED', 'PURGED', 'EXCLUDED')",
+            SELECT_COLS
         );
 
         let mut stmt = self.conn.prepare(&sql)?;
@@ -419,7 +433,21 @@ impl Db {
 
         let mut entries = Vec::new();
         for r in rows {
-            entries.push(r?);
+            let entry = Self::mark_missing_if_needed(r?);
+            if matches!(
+                entry.status.as_str(),
+                "MISSING" | "RESTORED" | "PURGED" | "EXCLUDED"
+            ) {
+                entries.push(entry);
+            }
+        }
+        entries.sort_by(|a, b| {
+            let a_time = a.purged_at.or(a.restored_at).unwrap_or(a.deleted_at);
+            let b_time = b.purged_at.or(b.restored_at).unwrap_or(b.deleted_at);
+            b_time.cmp(&a_time).then(b.id.cmp(&a.id))
+        });
+        if let Some(n) = limit {
+            entries.truncate(n);
         }
         Ok(entries)
     }
@@ -440,7 +468,7 @@ impl Db {
 
         let mut entries = Vec::new();
         for r in rows {
-            entries.push(r?);
+            entries.push(Self::mark_missing_if_needed(r?));
         }
         Ok(entries)
     }
@@ -496,6 +524,32 @@ impl Db {
             params![now_str, id],
         )?;
         Ok(())
+    }
+
+    /// Find a stored entry whose vault path resolves to `target`.
+    /// Checks PRESERVED, RESTORED (retained copy), and PENDING entries.
+    pub fn find_by_vault_path(&self, target: &Path) -> Result<Option<EntryRecord>> {
+        let sql = format!(
+            "SELECT {} FROM entries WHERE vault_path != '' AND status IN ('PRESERVED', 'RESTORED', 'PENDING') ORDER BY id DESC",
+            SELECT_COLS
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map([], Self::row_to_record)?;
+
+        let target_norm = crate::safety::normalize_lexical(target);
+        for r in rows {
+            let rec = r?;
+            let recorded = Path::new(&rec.vault_path);
+            if crate::safety::normalize_lexical(recorded) == target_norm {
+                return Ok(Some(rec));
+            }
+            if let Some(resolved) = resolve_storage_path(&rec.vault_path) {
+                if crate::safety::normalize_lexical(&resolved) == target_norm {
+                    return Ok(Some(rec));
+                }
+            }
+        }
+        Ok(None)
     }
 
     pub fn confirm_entry_preserved(
@@ -769,6 +823,64 @@ mod tests {
         db.update_entry_size(id, 52428800).unwrap();
         let entry_after = db.get_by_id(id).unwrap().unwrap();
         assert_eq!(entry_after.file_size, 52428800);
+
+        std::fs::remove_dir_all(&test_dir).ok();
+    }
+
+    #[test]
+    fn test_list_active_filters_missing_storage_and_history_reports_it() {
+        let test_dir = std::env::temp_dir().join(format!("rinode_test_missing_{}", std::process::id()));
+        std::fs::create_dir_all(&test_dir).unwrap();
+        let db = Db::open(&test_dir.join("test.db")).unwrap();
+
+        let present_blob = test_dir.join("present.bin");
+        std::fs::write(&present_blob, b"present").unwrap();
+        let missing_blob = test_dir.join("missing.bin");
+
+        let base = |name: &str, vault: String| NewEntry {
+            dev_major: 1,
+            dev_minor: 2,
+            mnt_id: 3,
+            inode_no: 12345,
+            original_path: format!("/test/{}", name),
+            filename: name.into(),
+            file_size: 7,
+            mode: 0o644,
+            uid: 1000,
+            gid: 1000,
+            quick_fingerprint: None,
+            vault_path: vault,
+            deleted_at: Utc::now(),
+            status: "PRESERVED".into(),
+            is_directory: false,
+            symlink_target: None,
+            link_type: "RENAME_MOVE".into(),
+        };
+
+        let present_id = db
+            .insert_entry(&base("present.txt", present_blob.to_string_lossy().to_string()))
+            .unwrap();
+        let missing_id = db
+            .insert_entry(&base("missing.txt", missing_blob.to_string_lossy().to_string()))
+            .unwrap();
+
+        let mut symlink = base("link.txt", String::new());
+        symlink.symlink_target = Some("present.txt".into());
+        symlink.link_type = "SYMLINK".into();
+        let symlink_id = db.insert_entry(&symlink).unwrap();
+
+        let active: Vec<i64> = db.list_active(None).unwrap().into_iter().map(|e| e.id).collect();
+        assert!(active.contains(&present_id));
+        assert!(active.contains(&symlink_id), "symlink entries have no vault blob and must stay active");
+        assert!(!active.contains(&missing_id), "missing storage blobs must not appear as active");
+
+        let history = db.list_history(None).unwrap();
+        let missing = history.iter().find(|e| e.id == missing_id).expect("missing entry must appear in history");
+        assert_eq!(missing.status, "MISSING");
+        assert_eq!(missing.vault_path, missing_blob.to_string_lossy());
+
+        let active_limited: Vec<i64> = db.list_active(Some(1)).unwrap().into_iter().map(|e| e.id).collect();
+        assert_eq!(active_limited.len(), 1);
 
         std::fs::remove_dir_all(&test_dir).ok();
     }

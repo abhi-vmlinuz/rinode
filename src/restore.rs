@@ -78,6 +78,13 @@ pub fn restore_entry(db: &Db, entry: &EntryRecord, keep_vault: bool, force: bool
         ));
     }
 
+    if entry.status == "MISSING" {
+        return Err(Error::new(
+            ErrorKind::NotFound,
+            format!("Cannot restore '{}': storage file is missing on disk", entry.filename),
+        ));
+    }
+
     // 1. Resolve and validate storage source on disk BEFORE touching destination
     let storage_path = if entry.link_type != "SYMLINK" {
         let p = crate::db::resolve_storage_path(&entry.vault_path).ok_or_else(|| {

@@ -113,10 +113,10 @@ rinode
   <img src="assets/rinode_dashboard.png" alt="rinode Interactive Dashboard" width="100%">
 </p>
 
-- **Left pane**: Table of deleted files (`DELETED`, ID, filename, size, deletion time, inode number).
+- **Left pane**: Table of deleted files (`DELETED`, ID, filename, size, deletion time, inode number). Entries whose storage blob is no longer on disk are excluded from this active list.
 - **Right pane**:
   - **Upper section (`DETAILS`)**: Inode metadata, permissions, ownership, deletion timestamp, 64KB content fingerprint, and storage path.
-  - **Lower section (`HISTORY`)**: Audit table of previously restored, purged, and excluded files, with status and local timestamps.
+  - **Lower section (`HISTORY`)**: Audit table of previously restored, purged, excluded, and `MISSING` (storage blob unavailable) files, with status and local timestamps.
 - **Navigation & focus**:
   - `Tab` / `BackTab` or `h` / `l` (or arrow keys) toggle focus between Deleted Files and History.
   - `j` / `k` navigate rows within the active pane.
@@ -287,26 +287,37 @@ rinode purge --all
 
 ## Shell integration
 
-`rinode init` generates a shell function named `r`:
-- `r` without arguments launches the terminal UI.
-- `r <files...>` preserves files using `rinode rm`.
-- `r ls`, `r restore <id>`, `r inspect <id>`, and `r purge` forward to their respective subcommands.
+`rinode init` configures shell integration and provides safe deletion wrappers:
+- **Primary safety alias (`--alias-rm`)**: Aliases `rm` to `rinode rm` to safeguard against accidental permanent file loss.
+- **Secondary shortcut (`r`)**: Launches the TUI when run with no arguments, forwards `r <files...>` directly to `rinode rm` with full file/directory tab completion, and forwards subcommands (`r ls`, `r restore <id>`, `r inspect <id>`, `r purge`).
 
-To load it, add the following to your shell configuration file:
+### Interactive injection (Recommended)
+
+Run `rinode init --inject` to interactively detect your shell (`fish`, `bash`, `zsh`), prompt to enable the safe `rm` alias and `r` shortcut, and inject into your config file:
+
+```bash
+rinode init --inject
+```
+
+During `sudo make install` or `make install-user`, this prompt runs automatically if executed in a terminal.
+
+### Manual shell configuration
+
+To configure manually, add the corresponding line to your shell configuration file:
 
 ### Fish (`~/.config/fish/config.fish`)
 ```fish
-rinode init fish | source
+rinode init fish --alias-rm | source
 ```
 
 ### Bash (`~/.bashrc`)
 ```bash
-eval "$(rinode init bash)"
+eval "$(rinode init bash --alias-rm)"
 ```
 
 ### Zsh (`~/.zshrc`)
 ```zsh
-eval "$(rinode init zsh)"
+eval "$(rinode init zsh --alias-rm)"
 ```
 
 ### Custom shortcut or disabling the wrapper
@@ -317,16 +328,10 @@ The default shortcut command name is `r`. If `r` conflicts with an existing tool
 rinode init fish --alias ri | source
 ```
 
-To disable the shortcut function entirely and keep only completions or standard `rm` redirection:
+To disable the shortcut function entirely and keep only standard `rm` redirection:
 
 ```fish
 rinode init fish --alias none --alias-rm | source
-```
-
-To replace standard `rm` with `rinode rm`, add the `--alias-rm` flag:
-
-```fish
-rinode init fish --alias-rm | source
 ```
 
 ## Storage directory and filename format
@@ -372,6 +377,8 @@ This format provides several properties:
 - **Lexical dot rejection**: Immediately rejects `.`, `..`, `./`, `../`, `foo/.`, `foo/..`, `/./`, and `/.` before filesystem resolution.
 - **Symlink double-checking**: Inspects both the symlink itself and its canonical target path; the strictest tier between them applies.
 - **Temporary directory carve-out**: The root directories of `/tmp` and `/var/tmp` are protected as Tier 0, while temporary child files inside them are treated as standard unlinked exclusions.
+- **Removable media carve-out**: `/run/media` itself stays protected, while removable filesystems mounted under `/run/media/<user>/<label>` are treated as normal user data (the mount root is still Tier 1).
+- **Vault entry cleanup**: Removing a stored blob directly with `rinode rm <storage-path>` purges the corresponding database entry instead of moving it into storage a second time; `rinode purge` and the TUI remain the preferred interfaces.
 - **Exclusion rule hardening**: The `rinode exclude` command rejects attempts to whitelist Tier 0 or Tier 1 system paths, preventing exclusion-inversion vulnerabilities.
 
 ### Audit logging

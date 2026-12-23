@@ -104,6 +104,52 @@ pub fn normalize_lexical(path: &Path) -> PathBuf {
     }
 }
 
+/// Convert `path` to an absolute, lexically normalized path without touching the filesystem.
+pub fn absolute_lexical(path: &Path) -> Result<PathBuf> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    Ok(normalize_lexical(&abs))
+}
+
+/// Returns true if `path` is inside (or is) rinode's internal data, storage, or configuration
+/// trees, or is an ancestor of the internal data tree.
+pub fn is_rinode_internal_path(path: &Path) -> bool {
+    let normalized = normalize_lexical(path);
+    let base_data = crate::config::base_data_dir().join("rinode");
+    if normalized == base_data
+        || normalized.starts_with(&base_data)
+        || (base_data.starts_with(&normalized) && normalized != Path::new("/"))
+    {
+        return true;
+    }
+
+    let config_dir = crate::config::config_dir();
+    if normalized == config_dir
+        || normalized.starts_with(&config_dir)
+        || normalized == Path::new("/etc/rinode")
+        || normalized.starts_with("/etc/rinode")
+    {
+        return true;
+    }
+
+    for comp in normalized.components() {
+        if let Component::Normal(os) = comp {
+            let s = os.to_string_lossy();
+            if s == ".rinode-storage"
+                || s.starts_with(".rinode-storage-")
+                || s == ".rinode-vault"
+            {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
 fn is_t2_sensitive(path: &Path, filename: &str, mode: u16) -> bool {
     let path_str = path.to_string_lossy();
 
@@ -174,6 +220,10 @@ fn classify_path(path: &Path, config: &Config) -> Result<SafetyTier> {
             if s == "/" {
                 return Ok(SafetyTier::T0Refuse);
             }
+        } else if *t0 == "/run" && s.starts_with("/run/media/") {
+            // Removable media mounts (udisks2) live under /run/media/<user>/<label>.
+            // Their contents are user data, not part of the /run runtime tmpfs.
+            continue;
         } else if s == *t0 || s.starts_with(&format!("{}/", t0)) {
             return Ok(SafetyTier::T0Refuse);
         }
@@ -185,6 +235,16 @@ fn classify_path(path: &Path, config: &Config) -> Result<SafetyTier> {
         return Ok(SafetyTier::T0Refuse);
     }
     if s.starts_with("/tmp/") || s.starts_with("/var/tmp/") {
+        return Ok(SafetyTier::Standard);
+    }
+
+    // Removable media mounted under /run/media: the media directory itself is
+    // protected, while files inside it are Standard. A mounted filesystem root
+    // is still raised to T1 by mount-boundary detection in resolve_checked.
+    if s == "/run/media" {
+        return Ok(SafetyTier::T0Refuse);
+    }
+    if s.starts_with("/run/media/") {
         return Ok(SafetyTier::Standard);
     }
 
@@ -332,7 +392,12 @@ pub fn resolve_checked(raw_path: &Path, config: &Config) -> Result<SafetyVerdict
         });
     }
 
-    if filename == "rinode.toml" || filename == "policy.toml" || norm_str.starts_with("/etc/rinode") {
+    let config_dir = crate::config::config_dir();
+    if normalized == config_dir
+        || normalized.starts_with(&config_dir)
+        || normalized == Path::new("/etc/rinode")
+        || normalized.starts_with("/etc/rinode")
+    {
         return Ok(SafetyVerdict {
             raw_path: clean_raw,
             normalized_path: normalized,
@@ -932,5 +997,49 @@ mod tests {
             let v_file = resolve_checked(&h.join("regular_file.txt"), &cfg).unwrap();
             assert_eq!(v_file.tier, SafetyTier::Standard);
         }
+    }
+
+    #[test]
+    fn test_run_media_removable_storage_not_t0() {
+        let cfg = Config::default();
+        assert_eq!(
+            resolve_checked(Path::new("/run"), &cfg).unwrap().tier,
+            SafetyTier::T0Refuse
+        );
+        assert_eq!(
+            resolve_checked(Path::new("/run/media"), &cfg).unwrap().tier,
+            SafetyTier::T0Refuse
+        );
+        // Ordinary user data on a removable drive mounted under /run/media
+        assert_eq!(
+            resolve_checked(Path::new("/run/media/elish4h/USB/photo.jpg"), &cfg).unwrap().tier,
+            SafetyTier::Standard
+        );
+        // Other /run contents remain T0
+        assert_eq!(
+            resolve_checked(Path::new("/run/systemd/resolve/stub-resolv.conf"), &cfg).unwrap().tier,
+            SafetyTier::T0Refuse
+        );
+    }
+
+    #[test]
+    fn test_config_protection_targets_real_config_not_arbitrary_toml() {
+        let cfg = Config::default();
+        let project_toml = resolve_checked(Path::new("/home/user/project/rinode.toml"), &cfg).unwrap();
+        assert_eq!(project_toml.tier, SafetyTier::Standard);
+
+        let user_cfg = resolve_checked(&crate::config::config_dir().join("config.toml"), &cfg).unwrap();
+        assert_eq!(user_cfg.tier, SafetyTier::T0Refuse);
+
+        let etc_cfg = resolve_checked(Path::new("/etc/rinode/config.toml"), &cfg).unwrap();
+        assert_eq!(etc_cfg.tier, SafetyTier::T0Refuse);
+    }
+
+    #[test]
+    fn test_internal_path_detection() {
+        assert!(is_rinode_internal_path(Path::new("/some/mount/.rinode-storage-1000/file")));
+        assert!(is_rinode_internal_path(Path::new("/some/mount/.rinode-storage/file")));
+        assert!(is_rinode_internal_path(Path::new("/some/mount/.rinode-vault/file")));
+        assert!(!is_rinode_internal_path(Path::new("/home/user/project/file.txt")));
     }
 }

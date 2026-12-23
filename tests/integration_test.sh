@@ -623,6 +623,53 @@ if [ ! -f "$TEST_ROOT/test_clobber.txt/important_subdir/keep.txt" ]; then
 fi
 echo "[+] Safe restore --force guardrail verified."
 
+# 8.11 Deleting a stored vault entry via rm purges it instead of re-vaulting
+echo "[TEST 8.11] Testing direct deletion of a vaulted entry does not duplicate it..."
+echo "vault entry payload" > "$TEST_ROOT/vault_rm_test.txt"
+"$BIN" rm "$TEST_ROOT/vault_rm_test.txt"
+VAULT_TARGET_ID=$("$BIN" ls --ids | grep "vault_rm_test.txt" | awk '{print $1}' | head -n 1)
+VAULT_TARGET_PATH=$("$BIN" inspect "$VAULT_TARGET_ID" | grep "Storage Location:" | awk '{print $NF}')
+if [ ! -e "$VAULT_TARGET_PATH" ]; then
+    echo "[!] Error: stored vault blob missing before delete test: $VAULT_TARGET_PATH"
+    exit 1
+fi
+"$BIN" rm "$VAULT_TARGET_PATH"
+if [ -e "$VAULT_TARGET_PATH" ]; then
+    echo "[!] Error: stored vault blob still exists after rm!"
+    exit 1
+fi
+if "$BIN" ls | grep -q "vault_rm_test.txt"; then
+    echo "[!] Error: vault entry still active after direct rm!"
+    exit 1
+fi
+DUP_COUNT=$(sqlite3 "$XDG_DATA_HOME/rinode/rinode.db" "SELECT COUNT(*) FROM entries WHERE filename LIKE 'vault_rm_test.txt__%';")
+if [ "$DUP_COUNT" != "0" ]; then
+    echo "[!] Error: deleting a vault entry created $DUP_COUNT duplicate re-vaulted entry(ies)!"
+    exit 1
+fi
+if [ "$(sqlite3 "$XDG_DATA_HOME/rinode/rinode.db" "SELECT COUNT(*) FROM entries WHERE original_path = '$TEST_ROOT/vault_rm_test.txt' AND status = 'PURGED';")" != "1" ]; then
+    echo "[!] Error: original vault entry was not marked PURGED exactly once!"
+    exit 1
+fi
+echo "[+] Direct deletion of a vaulted entry purged it without re-vaulting or duplicating."
+
+# 8.12 Missing storage blobs are hidden from active deleted list and shown as MISSING in history
+echo "[TEST 8.12] Testing missing storage blobs are not listed as active..."
+echo "missing blob payload" > "$TEST_ROOT/missing_blob_test.txt"
+"$BIN" rm "$TEST_ROOT/missing_blob_test.txt"
+MISSING_ID=$("$BIN" ls --ids | grep "missing_blob_test.txt" | awk '{print $1}' | head -n 1)
+MISSING_PATH=$("$BIN" inspect "$MISSING_ID" | grep "Storage Location:" | awk '{print $NF}')
+rm -f "$MISSING_PATH"
+if "$BIN" ls --ids | awk '{print $1}' | grep -qx "$MISSING_ID"; then
+    echo "[!] Error: entry with missing storage blob still appears in active list!"
+    exit 1
+fi
+if ! "$BIN" ls -a | grep "MISSING" | grep -q " $MISSING_ID "; then
+    echo "[!] Error: entry with missing storage blob not shown as MISSING in history!"
+    exit 1
+fi
+echo "[+] Missing storage blobs are excluded from active listing and marked MISSING in history."
+
 echo "[+] Safety policy and anti-trick protection verified successfully."
 
 # Cleanup test directory
