@@ -378,6 +378,16 @@ impl VaultManager {
             std::env::current_dir()?.join(path)
         };
 
+        if crate::safety::is_rinode_internal_path(&abs_path) {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "refusing to move '{}' into rinode internal storage; use 'rinode purge' or the TUI to remove stored entries",
+                    crate::safety::normalize_lexical(&abs_path).display()
+                ),
+            ));
+        }
+
         let info = statx_path(&abs_path)?;
         let is_excluded = self.config.is_excluded(&abs_path, &filename, info.is_dir);
 
@@ -696,5 +706,19 @@ mod tests {
         // Restore permissions for cleanup
         let _ = fs::set_permissions(&sub, Permissions::from_mode(0o755));
         fs::remove_dir_all(&temp_dir).unwrap();
+    }
+
+    #[test]
+    fn test_preserve_refuses_paths_inside_storage() {
+        let temp_dir = std::env::temp_dir().join(format!("rinode_internal_test_{}", std::process::id()));
+        fs::create_dir_all(&temp_dir).unwrap();
+        let db = Db::open(&temp_dir.join("test.db")).unwrap();
+        let vm = VaultManager::new(Config::default());
+
+        let stored = temp_dir.join(".rinode-storage-1000").join("already_stored.txt");
+        let res = vm.preserve(&stored, &db, false);
+        assert!(res.is_err(), "preserve must refuse paths inside rinode storage");
+
+        fs::remove_dir_all(&temp_dir).ok();
     }
 }

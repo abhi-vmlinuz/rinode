@@ -167,6 +167,15 @@ Specify custom name for the shortcut command (default: \fBr\fR). Set to \fBnone\
 .TP
 .B \-\-alias\-rm
 Include shell alias or wrapper replacing standard \fBrm\fR with \fBrinode rm\fR.
+.TP
+.B \-\-inject
+Prompt interactively and inject shell integration into shell configuration files (~/.config/fish/config.fish, ~/.bashrc, ~/.zshrc).
+.TP
+.BR \-y ", " \-\-yes
+Automatically confirm all prompts during shell integration injection.
+.TP
+.B \-\-remove
+Remove injected rinode shell integration blocks from shell configuration files.
 .SS "Options for exclude"
 .TP
 .BR \-l ", " \-\-list
@@ -184,6 +193,9 @@ Remove an existing exclusion rule by its pattern text or numbered index.
 Paths representing \fB.\fR, \fB..\fR, \fB./\fR, \fB../\fR, \fBfoo/.\fR, \fBfoo/..\fR, or root aliases are immediately rejected prior to any filesystem resolution.
 Symlinks are double-checked: both the symbolic link and its canonical target path are evaluated, and the strictest tier applies.
 The root directories of \fI/tmp\fR and \fI/var/tmp\fR are protected against deletion, while temporary files inside them are permitted.
+Removable media mounted under \fI/run/media/<user>/<label>\fR is treated as normal user data (the mount root itself remains protected).
+Removing a stored blob directly with \fBrinode rm <storage-path>\fR purges the corresponding database entry instead of re-vaulting it.
+Entries whose storage blob is missing from disk are excluded from the active deleted list and reported as \fBMISSING\fR in history and by \fBrinode ls -a\fR.
 .TP
 .B Tier 0: Refuse (Critical System Roots & Rinode Files)
 Includes \fI/\fR, \fI/proc\fR, \fI/sys\fR, \fI/dev\fR, \fI/run\fR, internal storage directories (\fI.rinode-storage\fR), metadata database (\fIrinode.db\fR), and active configuration files.

@@ -161,13 +161,55 @@ fn is_crossing_fs(dir: &std::path::Path, root_dev: (u32, u32)) -> bool {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Cli::parse();
     let mut config = Config::load();
+    // Default to interactive TUI if no subcommand is passed
+    let command = args.command.unwrap_or(Commands::Tui);
+
+    if let Commands::Init {
+        shell,
+        alias,
+        alias_rm,
+        inject,
+        yes,
+        remove,
+    } = command
+    {
+        if remove {
+            if let Err(e) = init::remove_injected() {
+                eprintln!("rinode: remove init error: {}", e);
+                std::process::exit(1);
+            }
+        } else if inject {
+            if let Err(e) = init::inject_interactive(shell.as_deref(), &alias, alias_rm, yes) {
+                eprintln!("rinode: inject error: {}", e);
+                std::process::exit(1);
+            }
+        } else {
+            match init::generate_init(shell.as_deref(), &alias, alias_rm) {
+                Ok(script) => print!("{}", script),
+                Err(e) => {
+                    eprintln!("rinode: init error: {}", e);
+                    std::process::exit(1);
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    if let Commands::Exclude {
+        pattern,
+        list,
+        test,
+        remove,
+    } = command
+    {
+        exclusion_cli::handle_exclude_command(&mut config, pattern, list, test, remove);
+        return Ok(());
+    }
+
     let db = Db::open_default()?;
 
     // Backfill real sizes for directories stored prior to recursive measurement
     db.backfill_directory_sizes();
-
-    // Default to interactive TUI if no subcommand is passed
-    let command = args.command.unwrap_or(Commands::Tui);
 
     match command {
         Commands::Tui => {
@@ -207,11 +249,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 verbose,
             };
 
+            // Deleting a file that is already a stored vault entry is a purge, not
+            // another vaulting operation. Partition those targets out before the
+            // safety tier check so a legitimate vault cleanup never re-vaults itself.
+            let mut vault_purge_targets: Vec<(std::path::PathBuf, db::EntryRecord)> = Vec::new();
+            let mut paths_to_delete: Vec<std::path::PathBuf> = Vec::new();
+            for path in &paths {
+                let matched = safety::absolute_lexical(path)
+                    .ok()
+                    .and_then(|norm| db.find_by_vault_path(&norm).ok().flatten().map(|entry| (norm, entry)));
+                if let Some(target) = matched {
+                    vault_purge_targets.push(target);
+                } else {
+                    paths_to_delete.push(path.clone());
+                }
+            }
+
             let mut verdicts = Vec::new();
             let mut resolved_paths = Vec::new();
             let mut has_resolution_error = false;
 
-            for path in &paths {
+            for path in &paths_to_delete {
                 match safety::resolve_checked(path, &config) {
                     Ok(verdict) => {
                         resolved_paths.push(verdict.raw_path.clone());
@@ -224,7 +282,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
 
-            if has_resolution_error && verdicts.is_empty() {
+            if has_resolution_error && verdicts.is_empty() && vault_purge_targets.is_empty() {
                 std::process::exit(1);
             }
 
@@ -234,11 +292,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
 
             // GNU rm -I: prompt once if removing more than 3 files or removing recursively
-            if interactive_once && !interactive && is_term && (resolved_paths.len() > 3 || recursive) {
+            let total_targets = resolved_paths.len() + vault_purge_targets.len();
+            if interactive_once && !interactive && is_term && (total_targets > 3 || recursive) {
                 use std::io::Write;
                 eprint!(
                     "rinode: remove {} argument(s) (recursive: {})? [y/N]: ",
-                    resolved_paths.len(),
+                    total_targets,
                     recursive
                 );
                 std::io::stderr().flush().ok();
@@ -255,6 +314,69 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut excluded_count = 0;
             let mut new_ids: Vec<i64> = Vec::new();
             let mut has_removal_error = false;
+
+            // Delete stored vault entries by purging them in place (never re-vault).
+            for (path, entry) in &vault_purge_targets {
+                if !path.exists() && !path.is_symlink() {
+                    if !force {
+                        eprintln!("rinode: cannot remove '{}': No such file or directory", path.display());
+                        has_removal_error = true;
+                    }
+                    continue;
+                }
+
+                let is_directory = match fs::symlink_metadata(path) {
+                    Ok(m) => m.is_dir(),
+                    Err(_) => false,
+                };
+
+                if is_directory && !recursive {
+                    if dir {
+                        let is_empty = match fs::read_dir(path) {
+                            Ok(mut entries) => entries.next().is_none(),
+                            Err(e) => {
+                                eprintln!("rinode: cannot remove '{}': {}", path.display(), e);
+                                has_removal_error = true;
+                                continue;
+                            }
+                        };
+                        if !is_empty {
+                            eprintln!("rinode: cannot remove '{}': Directory not empty", path.display());
+                            has_removal_error = true;
+                            continue;
+                        }
+                    } else {
+                        eprintln!("rinode: cannot remove '{}': Is a directory", path.display());
+                        has_removal_error = true;
+                        continue;
+                    }
+                }
+
+                if interactive && is_term {
+                    use std::io::Write;
+                    let kind = if is_directory { "directory" } else { "file" };
+                    eprint!("rinode: remove {} '{}'? [y/N]: ", kind, path.display());
+                    std::io::stderr().flush().ok();
+                    let mut resp = String::new();
+                    if std::io::stdin().read_line(&mut resp).is_err() || !resp.trim().eq_ignore_ascii_case("y") {
+                        continue;
+                    }
+                }
+
+                if verbose {
+                    println!("rinode: purging stored entry '{}'", path.display());
+                }
+
+                match db.purge_entry(entry) {
+                    Ok(_) => {
+                        println!("Purged [{}] '{}' from storage.", entry.id, entry.filename);
+                    }
+                    Err(e) => {
+                        eprintln!("rinode: failed to remove '{}': {}", path.display(), e);
+                        has_removal_error = true;
+                    }
+                }
+            }
 
             for path in resolved_paths {
                 if !path.exists() && !path.is_symlink() {
@@ -475,6 +597,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         "RESTORED" => Cell::new("RESTORED").fg(Color::Cyan),
                         "PURGED" => Cell::new("PURGED").fg(Color::Red),
                         "EXCLUDED" => Cell::new("EXCLUDED").fg(Color::Yellow),
+                        "MISSING" => Cell::new("MISSING").fg(Color::Yellow),
                         _ => Cell::new(&entry.status),
                     };
                     row_cells.push(status_cell);
@@ -521,7 +644,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     println!("  Permissions (Oct): {:04o}", entry.mode);
                     println!("  Owner UID / GID:   {} / {}", entry.uid, entry.gid);
                     println!("  Link / Move Type:  {}", entry.link_type);
-                    let display_status = if entry.status == "PRESERVED" { "DELETED" } else { &entry.status };
+                    let display_status = if entry.status == "PRESERVED" {
+                        if Db::storage_available(&entry) {
+                            "DELETED"
+                        } else {
+                            "MISSING (storage file not found)"
+                        }
+                    } else {
+                        &entry.status
+                    };
                     println!("  Status:            {}", display_status);
                     println!("  Deleted At:        {}", entry.deleted_at.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M:%S %z"));
                     if let Some(restored_at) = entry.restored_at {
@@ -644,24 +775,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
 
-        Commands::Init { shell, alias, alias_rm } => {
-            match init::generate_init(shell.as_deref(), &alias, alias_rm) {
-                Ok(script) => print!("{}", script),
-                Err(e) => {
-                    eprintln!("rinode: init error: {}", e);
-                    std::process::exit(1);
-                }
-            }
-        }
-
-        Commands::Exclude {
-            pattern,
-            list,
-            test,
-            remove,
-        } => {
-            exclusion_cli::handle_exclude_command(&mut config, pattern, list, test, remove);
-        }
+        Commands::Init { .. } | Commands::Exclude { .. } => unreachable!(),
     }
 
     Ok(())

@@ -652,20 +652,8 @@ fn format_binary_preview(path: &Path, filename: &str, detected_type: &str, theme
 }
 
 pub fn generate_preview(entry: &EntryRecord, theme: &Theme) -> PreviewContent {
-    let path = Path::new(&entry.vault_path);
-    if entry.vault_path.is_empty() || !path.exists() {
-        return PreviewContent {
-            category: "Missing".into(),
-            summary: "Vault copy not found on disk".into(),
-            lines: vec![
-                Line::from(Span::styled("Storage file not found on disk.", Style::default().fg(theme.warning))),
-                Line::from(Span::styled(format!("Path: {}", entry.vault_path), Style::default().fg(theme.label_fg))),
-                Line::from(Span::styled(format!("Status: {}", entry.status), Style::default().fg(theme.label_fg))),
-            ],
-        };
-    }
-
-    if let Some(target) = &entry.symlink_target {
+    if entry.link_type == "SYMLINK" || entry.symlink_target.is_some() {
+        let target = entry.symlink_target.as_deref().unwrap_or("");
         let target_path = Path::new(target);
         let exists = target_path.exists();
         let lines = vec![
@@ -675,7 +663,7 @@ pub fn generate_preview(entry: &EntryRecord, theme: &Theme) -> PreviewContent {
             ]),
             Line::from(vec![
                 Span::styled("Target:       ", Style::default().fg(theme.label_fg)),
-                Span::styled(target.clone(), Style::default().fg(theme.value_fg)),
+                Span::styled(target.to_string(), Style::default().fg(theme.value_fg)),
             ]),
             Line::from(vec![
                 Span::styled("Destination:  ", Style::default().fg(theme.label_fg)),
@@ -691,6 +679,19 @@ pub fn generate_preview(entry: &EntryRecord, theme: &Theme) -> PreviewContent {
             lines,
         };
     }
+
+    let Some(path_buf) = crate::db::resolve_storage_path(&entry.vault_path) else {
+        return PreviewContent {
+            category: "Missing".into(),
+            summary: "Vault copy not found on disk".into(),
+            lines: vec![
+                Line::from(Span::styled("Storage file not found on disk.", Style::default().fg(theme.warning))),
+                Line::from(Span::styled(format!("Path: {}", entry.vault_path), Style::default().fg(theme.label_fg))),
+                Line::from(Span::styled(format!("Status: {}", entry.status), Style::default().fg(theme.label_fg))),
+            ],
+        };
+    };
+    let path = path_buf.as_path();
 
     if entry.is_directory {
         return format_directory_preview(path, &entry.filename, theme);
@@ -771,11 +772,19 @@ pub fn generate_preview(entry: &EntryRecord, theme: &Theme) -> PreviewContent {
 
 pub fn generate_diff(entry: &EntryRecord, theme: &Theme) -> Result<Vec<Line<'static>>, String> {
     let orig = Path::new(&entry.original_path);
-    let vault = Path::new(&entry.vault_path);
+    let is_symlink = entry.link_type == "SYMLINK" || entry.symlink_target.is_some();
+    let resolved_vault = if is_symlink {
+        None
+    } else {
+        crate::db::resolve_storage_path(&entry.vault_path)
+    };
 
-    if !vault.exists() {
+    if !is_symlink && resolved_vault.is_none() {
         return Err(format!("Storage copy not found at '{}'.", entry.vault_path));
     }
+    let vault = resolved_vault
+        .as_deref()
+        .unwrap_or_else(|| Path::new(&entry.vault_path));
 
     if !orig.exists() {
         if entry.is_directory || vault.is_dir() {
@@ -1127,6 +1136,41 @@ mod tests {
         assert!(!diff_lines.is_empty());
         let joined: String = diff_lines.iter().map(|l| l.to_string()).collect();
         assert!(joined.contains("vacant"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_preview_missing_storage_reported() {
+        let theme = &THEMES[0];
+        let dir = std::env::temp_dir().join(format!("rinode_test_prev_missing_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let missing_file = dir.join("does_not_exist.bin");
+
+        let mut entry = sample_entry(&missing_file, false);
+        entry.status = "MISSING".into();
+        let preview = generate_preview(&entry, theme);
+        assert_eq!(preview.category, "Missing");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_symlink_preview_does_not_require_vault_blob() {
+        let theme = &THEMES[0];
+        let dir = std::env::temp_dir().join(format!("rinode_test_prev_symlink_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let link = dir.join("link.txt");
+        fs::write(dir.join("target.txt"), "target").unwrap();
+        std::os::unix::fs::symlink("target.txt", &link).unwrap();
+
+        let mut entry = sample_entry(&link, false);
+        entry.vault_path = String::new();
+        entry.link_type = "SYMLINK".into();
+        entry.symlink_target = Some("target.txt".into());
+
+        let preview = generate_preview(&entry, theme);
+        assert_eq!(preview.category, "Symlink");
 
         let _ = fs::remove_dir_all(&dir);
     }

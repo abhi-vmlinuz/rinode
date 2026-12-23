@@ -1,6 +1,61 @@
 #compdef rinode r
 
 _rinode() {
+    if [[ $words[1] != "rinode" ]]; then
+        case $words[2] in
+            ls)
+                _arguments \
+                    '(-n --limit)'{-n,--limit}'[Maximum entries to display]:limit:' \
+                    '(-a --all)'{-a,--all}'[Show all entries]'
+                return
+                ;;
+            restore)
+                _arguments \
+                    '(-k --keep-copy --keep-vault)'{-k,--keep-copy,--keep-vault}'[Keep snapshot copy in storage]' \
+                    '(-f --force)'{-f,--force}'[Overwrite if destination exists]' \
+                    '1:target:_files'
+                return
+                ;;
+            inspect)
+                _arguments '1:id:'
+                return
+                ;;
+            purge)
+                _arguments \
+                    '(-d --days)'{-d,--days}'[Purge entries older than N days]:days:' \
+                    '--all[Force purge all entries]' \
+                    '(-f --force)'{-f,--force}'[Force purge without confirmation]' \
+                    '*:targets:_files'
+                return
+                ;;
+            tui)
+                return
+                ;;
+            *)
+                local -a r_subcommands
+                r_subcommands=(
+                    'ls:List recently deleted files'
+                    'restore:Restore a deleted file or directory'
+                    'inspect:Inspect detailed metadata of an entry'
+                    'purge:Purge expired files from storage'
+                    'tui:Launch interactive terminal dashboard'
+                )
+                if (( CURRENT == 2 )); then
+                    _describe -t r_subcommands 'subcommand' r_subcommands
+                fi
+                _arguments \
+                    '(-p --no-storage --no-vault --permanent)'{-p,--no-storage,--no-vault,--permanent}'[Permanently delete without moving to storage]' \
+                    '(-f --force)'{-f,--force}'[Force deletion without warnings]' \
+                    '(-r -R --recursive)'{-r,-R,--recursive}'[Remove directories recursively]' \
+                    '(-v --verbose)'{-v,--verbose}'[Explain what is being done]' \
+                    '(-i --interactive)'{-i,--interactive}'[Prompt before removal]' \
+                    '(-d --dir)'{-d,--dir}'[Remove empty directories]' \
+                    '*:file:_files'
+                return
+                ;;
+        esac
+    fi
+
     local -a commands
     commands=(
         'rm:Safely delete files or directories by moving them into storage'
@@ -62,6 +117,9 @@ _rinode() {
                     _arguments \
                         '--alias[Custom shortcut command name (default: r)]:name:' \
                         '--alias-rm[Also alias rm to rinode rm]' \
+                        '--inject[Interactively prompt and inject shell integration into configuration files]' \
+                        '(-y --yes)'{-y,--yes}'[Automatically confirm prompts when injecting shell integration]' \
+                        '--remove[Remove injected shell integration from configuration files]' \
                         '1:shell:(fish bash zsh)'
                     ;;
                 exclude)
@@ -77,4 +135,3 @@ _rinode() {
 }
 
 _rinode "$@"
-

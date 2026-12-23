@@ -425,6 +425,7 @@ fn main_loop<B: ratatui::backend::Backend>(
                         "RESTORED" => ("RESTORED", theme.status_restored),
                         "PURGED" => ("PURGED", theme.status_purged),
                         "EXCLUDED" => ("EXCLUDED", theme.status_excluded),
+                        "MISSING" => ("MISSING", theme.warning),
                         _ => ("HISTORY", theme.secondary),
                     };
                     Line::from(vec![
@@ -453,6 +454,7 @@ fn main_loop<B: ratatui::backend::Backend>(
                     "RESTORED" => theme.status_restored,
                     "PURGED" => theme.status_purged,
                     "EXCLUDED" => theme.status_excluded,
+                    "MISSING" => theme.warning,
                     _ => theme.secondary,
                 };
 
@@ -632,6 +634,7 @@ fn main_loop<B: ratatui::backend::Backend>(
                         "RESTORED" => theme.status_restored,
                         "PURGED" => theme.status_purged,
                         "EXCLUDED" => theme.status_excluded,
+                        "MISSING" => theme.warning,
                         _ => theme.secondary,
                     };
 
@@ -877,6 +880,7 @@ fn main_loop<B: ratatui::backend::Backend>(
                         "RESTORED" => theme.status_restored,
                         "PURGED" => theme.status_purged,
                         "EXCLUDED" => theme.status_excluded,
+                        "MISSING" => theme.warning,
                         _ => theme.secondary,
                     };
 
